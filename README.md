@@ -1,48 +1,60 @@
 # SwiftTalk
 
-SwiftTalk is a full-stack messaging app for direct conversations, file sharing, and browser voice and video calls. It combines a Next.js interface with a Java 21 Spring Boot backend, MySQL for persistent data, and Redis-compatible storage for temporary attachments.
+SwiftTalk is a full-stack messaging app with live chat, file sharing, and browser voice and video calls. It combines a Next.js interface with a Java 21 Spring Boot backend, MySQL for persistent data, and Redis for temporary attachments.
 
 ## Features
 
 | Feature | What it does |
 | --- | --- |
-| Accounts and profiles | Create an account, sign in with email and password, edit your username and bio, and upload a profile photo. Local signup opens chat directly. |
-| Direct messaging | Send messages in real time over STOMP and WebSocket. Reopen a conversation to load its history from MySQL. |
-| Attachments | Share images, PDFs, and other files. Images display inline, and recipients can open or download attachments from the conversation. |
-| Voice and video calls | Start a WebRTC call from a conversation. The recipient can accept or decline, and either participant can hang up. |
+| Accounts and profiles | Sign up and start chatting right away, edit your name, about text and photo, and change your password. |
+| Live messaging | Messages arrive without refreshing, with unread counts, sent and read ticks, typing indicator and online status. |
+| Attachments | Share photos, videos, audio and documents up to 25 MB, including a photo taken with your phone camera. |
+| Voice and video calls | Ring, accept or decline, mute, turn the camera off and switch cameras. Busy, missed and offline calls are reported. |
+| Call history | See incoming, outgoing and missed calls with their duration, and call back in one tap. |
+| Chat tools | Filter unread or online people, search messages in a chat, browse shared files, and clear a chat. |
+| Responsive layout | A dark layout with a side rail on laptops and bottom tabs on phones. |
 
 ## Screenshots
+
+### Messaging and shared files
+
+![Chat with a photo and a PDF, next to the contact panel with shared media](docs/chat-attachments.png)
+
+### Video calling
+
+![Video call with the other person full screen and a small self view](docs/video-call.png)
+
+### On a phone
+
+| Chats | Conversation | Video call | Call history |
+| --- | --- | --- | --- |
+| ![Phone chat list](docs/mobile-chats.png) | ![Phone conversation](docs/mobile-chat.png) | ![Phone video call](docs/mobile-call.png) | ![Phone call history](docs/mobile-calls.png) |
 
 ### Signup
 
 ![SwiftTalk signup screen](docs/signup.png)
 
-### Messaging and attachments
-
-![SwiftTalk conversation showing a text message, an inline image, and downloadable files](docs/chat-attachments.png)
-
-### Video calling
-
-![SwiftTalk video call showing the remote video and local camera preview](docs/video-call.png)
-
-The screenshots use test accounts and synthetic camera input.
+The screenshots use test accounts and an illustrated camera feed.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    Browser["Next.js / React browser client"] <-->|REST and STOMP / WebSocket| API["Spring Boot"]
-    Browser <-->|WebSocket signaling| API
+    Browser["Next.js / React browser client"] <-->|REST| API["Spring Boot"]
+    Browser <-->|STOMP over WebSocket for chat| API
+    Browser <-->|WebSocket for call signaling| API
     Browser <-->|WebRTC audio and video| Peer["Other browser"]
-    API --> DB["MySQL: accounts, messages, call events"]
+    API --> DB["MySQL: accounts, messages, call history"]
     API --> Cache["Redis: temporary attachments"]
 ```
 
+Both WebSocket connections require the login token, and the server takes the sender from that token. Audio and video flow between the two browsers; the server only passes the messages that set up the call.
+
 ## Run locally on Windows
 
-You need JDK 21, Node.js 22, MySQL, and a Redis-compatible service for attachments. The Maven wrapper downloads Maven when needed.
+You need JDK 21, Node.js 22, MySQL, and Redis for attachments. The Maven wrapper downloads Maven when needed.
 
-1. Create the application database and a dedicated MySQL user. Replace the sample password and enter the same value when the backend prompts for it.
+1. Create the database and a dedicated MySQL user. Replace the sample password and enter the same value when the backend prompts for it.
 
    ```sql
    CREATE DATABASE swift_db CHARACTER SET utf8mb4;
@@ -50,7 +62,15 @@ You need JDK 21, Node.js 22, MySQL, and a Redis-compatible service for attachmen
    GRANT ALL PRIVILEGES ON swift_db.* TO 'swifttalk'@'127.0.0.1';
    ```
 
-2. Start the backend from the repository root. The default MySQL address is `127.0.0.1:3306`. Use `DB_URL` and `DB_USER` if your connection differs.
+2. Start Redis. With Docker Desktop:
+
+   ```powershell
+   docker run -d --name swifttalk-redis -p 127.0.0.1:6379:6379 redis:7
+   ```
+
+   Later, use `docker start swifttalk-redis`.
+
+3. Start the backend from the repository root. The default MySQL address is `127.0.0.1:3306`. Use `DB_URL` and `DB_USER` if your connection differs.
 
    ```powershell
    Set-Location .\SwiftTalk_Backend
@@ -60,7 +80,9 @@ You need JDK 21, Node.js 22, MySQL, and a Redis-compatible service for attachmen
    .\mvnw.cmd '-Dspring-boot.run.profiles=local' spring-boot:run
    ```
 
-3. Start the frontend in another terminal from the repository root.
+   The `local` profile accepts connections from this computer only.
+
+4. Start the frontend in another terminal from the repository root.
 
    ```powershell
    Set-Location .\swifttalk-frontend
@@ -68,16 +90,36 @@ You need JDK 21, Node.js 22, MySQL, and a Redis-compatible service for attachmen
    npm.cmd exec -- next dev --port 3002 --hostname 127.0.0.1
    ```
 
-4. For attachments, start Redis at `127.0.0.1:6379`. On Windows, [Memurai Developer](https://www.nuget.org/packages/MemuraiDeveloper) can run directly without Docker Desktop. From the extracted folder containing `memurai.exe`, run:
+5. Open [localhost:3002](http://localhost:3002). Create two accounts in a regular and a private window, then chat, share a file and start a call.
+
+## Use it from a phone on the same Wi-Fi
+
+Do this only on a network you trust. Replace `LAPTOP_IP` with the computer's Wi-Fi address.
+
+1. Start the backend without the `local` profile and allow the phone's address.
 
    ```powershell
-   .\memurai.exe --bind 127.0.0.1 --protected-mode yes --port 6379
+   $env:ALLOWED_ORIGINS = 'http://localhost:3002,http://LAPTOP_IP:3002'
+   .\mvnw.cmd spring-boot:run
    ```
 
-5. Open [localhost:3002](http://localhost:3002). Create two accounts in separate browser profiles or a regular and private window. Send a message, share a file, and accept a call from the receiving session.
+2. Start the frontend with `npm.cmd run dev`, which listens on the network.
 
-## Verification and deployment scope
+3. Allow ports 3002 and 8080 through Windows Firewall for private networks.
 
-The local verification used two Chromium sessions against MySQL and a Redis-compatible service. It covered signup, login, logout, live text delivery, byte-for-byte file, image and PDF downloads, and two-way audio and video with synthetic media devices.
+4. Open `http://LAPTOP_IP:3002` on the phone.
 
-The local profile binds the backend to loopback and skips signup verification. Deployments outside that profile require SMTP or Twilio configuration for verification. Cross-network calling and physical camera and microphone testing remain unverified. A public deployment also needs authenticated signaling and tighter access controls for profiles and attachments.
+Browsers block the camera and microphone on plain HTTP, so calls from a phone need extra setup. For testing in Chrome on Android, add the address under `chrome://flags/#unsafely-treat-insecure-origin-as-secure`, then turn the setting off afterwards.
+
+## Verification and limits
+
+Two headless Chrome sessions with synthetic camera and microphone input were used against MySQL and Redis. The checks covered login, live messages, read ticks, photo and document sharing, message search, video calls, missed and declined calls, call history, and the phone layout.
+
+Limits:
+
+- Calls use a public STUN server and no TURN server, so calls between different networks may fail.
+- Signup does not verify email or phone, and there is no password reset.
+- Attachments expire, and anyone with an attachment's link can download it.
+- Signed-in users can see other users' email addresses.
+- Traffic is plain HTTP and WebSocket. A public deployment needs HTTPS and tighter access controls.
+- Chats are one to one. There are no group chats.
