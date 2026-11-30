@@ -5,13 +5,8 @@ import { Eye, EyeOff } from 'lucide-react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import AuthLayout from '@/components/layout/AuthLayout';
-import api from '@/lib/axios'; // Custom Axios instance
-
-interface LoginResponse {
-  token: string;
-  userId: string;
-  role: string;
-}
+import api from '@/lib/axios';
+import { errorMessage, saveSession } from '@/lib/session';
 
 export default function LoginPage() {
   const router = useRouter();
@@ -33,20 +28,11 @@ export default function LoginPage() {
     setError('');
 
     try {
-      const response = await api.post<LoginResponse>('/auth/login', formData);
-      const { token, userId, role } = response.data;
-
-      // Store token and user info
-      localStorage.setItem('token', token);
-      localStorage.setItem('userId', userId);
-      localStorage.setItem('role', role);
-
-      // ✅ Redirect to profile page
+      const { data } = await api.post('/auth/login', formData);
+      saveSession(data);
       router.push('/chat');
-    } catch (err: any) {
-      const message = err?.response?.data?.message || 'Login failed';
-      setError(message);
-    } finally {
+    } catch (err) {
+      setError(errorMessage(err, 'Login failed.'));
       setLoading(false);
     }
   };
@@ -70,7 +56,7 @@ export default function LoginPage() {
         </div>
         {error && <p role="alert" className="auth-error">{error}</p>}
         <button type="submit" className="auth-primary" disabled={!ready || loading}>
-          {loading ? 'Logging in?' : 'Log in'}
+          {loading ? 'Logging in…' : 'Log in'}
         </button>
       </form>
       <p className="auth-footer">New to SwiftTalk? <Link href="/signup">Create an account</Link></p>

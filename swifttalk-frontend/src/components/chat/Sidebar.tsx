@@ -1,259 +1,173 @@
 'use client';
 
-import { MessageCircle } from 'lucide-react';
-import { useEffect, useState } from 'react';
-import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
-import { ScrollArea } from '@/components/ui/scroll-area';
-import { Input } from '@/components/ui/input';
-import {
-  Popover,
-  PopoverContent,
-  PopoverTrigger
-} from '@/components/ui/popover';
-import ProfileDetails from '@/components/shared/ProfileDetails';
-import ProfileImageModal from '@/components/shared/ProfileImageModal';
-import ImageCropModal from '@/components/shared/ImageCropModal';
-import axios from '@/lib/axios';
-import { User } from '@/types/chat';
+import { useState } from 'react';
+import { Plus, Search, X } from 'lucide-react';
+import UserAvatar from '@/components/shared/UserAvatar';
+import Ticks from './Ticks';
+import { describeCall, formatListTime, previewText } from '@/lib/format';
+import type { CallEntry, Conversation, User } from '@/types/chat';
 
 interface Props {
-  currentUser: User | null;
+  me: User | undefined;
+  myId: number;
   users: User[];
-  selectedUser: User | null;
-  onSelect: (user: User) => void;
-  imageMap: Record<string, string>;
+  conversations: Record<number, Conversation>;
+  calls: CallEntry[];
+  activeId: number | null;
+  online: number[];
+  typing: number[];
+  avatarVersion: number;
+  onSelect: (id: number) => void;
+  onNewChat: () => void;
+  onOpenProfile: () => void;
 }
 
-interface FullProfile {
-  id: string;
-  username: string;
-  email: string;
-  bio: string;
-  hasProfileImage: boolean;
-}
+type Filter = 'All' | 'Unread' | 'Online';
 
 export default function Sidebar({
-  currentUser,
+  me,
+  myId,
   users,
-  selectedUser,
+  conversations,
+  calls,
+  activeId,
+  online,
+  typing,
+  avatarVersion,
   onSelect,
-  imageMap
+  onNewChat,
+  onOpenProfile,
 }: Props) {
-  const [showImageModal, setShowImageModal] = useState(false);
-  const [showCropModal, setShowCropModal] = useState(false);
-  const [selectedImage, setSelectedImage] = useState<string>('');
-  const [profileData, setProfileData] = useState<FullProfile | null>(null);
-  const [imageUrl, setImageUrl] = useState<string | null>(null);
-  const [refreshKey, setRefreshKey] = useState(0);
-  const [searchTerm, setSearchTerm] = useState('');
-  const [openUserPopover, setOpenUserPopover] = useState<number | null>(null);
+  const [query, setQuery] = useState('');
+  const [filter, setFilter] = useState<Filter>('All');
 
-  const userId =
-    typeof window !== 'undefined' ? localStorage.getItem('userId') : null;
-  const BACKEND_URL = 'http://localhost:8080';
+  const latestCall = new Map<number, CallEntry>();
+  for (const call of calls) {
+    if (!latestCall.has(call.partnerId)) latestCall.set(call.partnerId, call);
+  }
 
-  const fetchUserProfile = async () => {
-    if (!userId) return;
-    try {
-      const res = await axios.get<FullProfile>(`/users/${userId}`);
-      const data = res.data;
-      setProfileData(data);
-      if (data.hasProfileImage) {
-        const ts = Date.now();
-        setImageUrl(`${BACKEND_URL}/users/${userId}/profile-image?ts=${ts}`);
-      } else {
-        setImageUrl(null);
-      }
-      setRefreshKey(prev => prev + 1);
-    } catch {
-      alert('Failed to load profile');
+  const activity = (id: number) => {
+    const message = conversations[id]?.lastMessage;
+    const call = latestCall.get(id);
+    if (call && (!message || new Date(call.timestamp) > new Date(message.timestamp))) {
+      return { time: call.timestamp, call, message: undefined };
     }
+    return message ? { time: message.timestamp, message, call: undefined } : null;
   };
 
-  useEffect(() => {
-    fetchUserProfile();
-  }, [userId]);
-
-  const handleRawFileSelection = (file: File) => {
-    const reader = new FileReader();
-    reader.onloadend = () => {
-      if (typeof reader.result === 'string') {
-        setSelectedImage(reader.result);
-        setShowCropModal(true);
-      }
-    };
-    reader.readAsDataURL(file);
-  };
-
-  const handleImageUpload = async (file: File) => {
-    if (!userId) return;
-    const formData = new FormData();
-    formData.append('file', file);
-    try {
-      await axios.post(`/users/${userId}/profile-image`, formData);
-      setShowCropModal(false);
-      setShowImageModal(false);
-      fetchUserProfile();
-    } catch {
-      alert('Failed to upload image');
-    }
-  };
-
-  const handleImageDelete = async () => {
-    if (!userId) return;
-    try {
-      await axios.delete(`/users/${userId}/profile-image`);
-      setShowImageModal(false);
-      fetchUserProfile();
-    } catch {
-      alert('Failed to delete image');
-    }
-  };
-
-  const currentAvatarUrl = profileData
-    ? imageUrl
-    : currentUser && imageMap[currentUser.id];
-
-  const filteredUsers = users.filter(user =>
-    user.username.toLowerCase().includes(searchTerm.toLowerCase())
-  );
+  const text = query.trim().toLowerCase();
+  const others = users.filter((user) => user.id !== myId && user.username.toLowerCase().includes(text));
+  const rows = others
+    .filter((user) => {
+      if (filter === 'Unread') return (conversations[user.id]?.unread ?? 0) > 0;
+      if (filter === 'Online') return online.includes(user.id);
+      return text !== '' || activity(user.id) !== null || user.id === activeId;
+    })
+    .sort((a, b) => {
+      const first = activity(a.id)?.time;
+      const second = activity(b.id)?.time;
+      if (first && second) return new Date(second).getTime() - new Date(first).getTime();
+      if (first || second) return first ? -1 : 1;
+      return a.username.localeCompare(b.username);
+    });
 
   return (
-    <div className="flex h-full min-h-0 flex-col border-slate-200 bg-white p-4 md:border-r">
-      <h1 className="mb-4 flex items-center gap-2.5 text-lg font-bold text-slate-900">
-        <MessageCircle aria-hidden="true" className="size-9 rounded-xl bg-emerald-100 p-2 text-emerald-800" />
-        SwiftTalk
-      </h1>
-      {/* Current User Profile (editable) */}
-      {currentUser && (
-        <Popover
-          open={openUserPopover === currentUser.id}
-          onOpenChange={open => setOpenUserPopover(open ? currentUser.id : null)}
-        >
-          <PopoverTrigger asChild>
-            <div
-              onClick={() => setOpenUserPopover(currentUser.id)}
-              className="flex items-center gap-3 mb-4 cursor-pointer p-2 rounded-lg hover:bg-gray-100"
-            >
-              <Avatar className="h-10 w-10 ring-2 ring-emerald-600 shadow">
-                {currentAvatarUrl && <AvatarImage src={currentAvatarUrl} alt="" />}
-                <AvatarFallback>{currentUser.username[0]}</AvatarFallback>
-              </Avatar>
-              <div className="text-sm">
-                <p className="font-semibold text-gray-800">{currentUser.username}</p>
-                <p className="text-gray-400 text-xs">You</p>
-              </div>
-            </div>
-          </PopoverTrigger>
+    <div className="flex h-full min-h-0 flex-col">
+      <header className="flex shrink-0 items-center gap-2 px-4 pb-2.5 pt-4">
+        <h1 className="flex-1 text-2xl font-bold tracking-tight text-white">SwiftTalk</h1>
+        <button type="button" onClick={onNewChat} aria-label="New chat" title="New chat" className="grid size-10 place-items-center rounded-full text-dim hover:bg-raised">
+          <Plus size={22} />
+        </button>
+        <button type="button" onClick={onOpenProfile} aria-label="Your profile" className="rounded-full">
+          <UserAvatar user={me} size={36} version={avatarVersion} />
+        </button>
+      </header>
 
-          <PopoverContent
-            className="z-50 p-0 bg-transparent border-none shadow-none"
-            align="start"
-            side="right"
-            sideOffset={8}
-          >
-            <div className="w-[min(350px,calc(100vw-24px))] bg-white rounded-xl shadow-xl">
-              {profileData && (
-                <ProfileDetails
-                  key={refreshKey}
-                  userId={profileData.id}
-                  username={profileData.username}
-                  email={profileData.email}
-                  bio={profileData.bio}
-                  imageUrl={imageUrl}
-                  openImageModal={() => setShowImageModal(true)}
-                  refreshProfile={fetchUserProfile}
-                />
-              )}
-            </div>
-          </PopoverContent>
-        </Popover>
-      )}
-
-      {/* Chat Search */}
-      <h2 className="text-sm font-semibold text-gray-600 mb-2">Chats</h2>
-      <Input
-        type="text"
-        placeholder="Search people"
-        aria-label="Search people"
-        value={searchTerm}
-        onChange={e => setSearchTerm(e.target.value)}
-        className="mb-3"
-      />
-
-      {/* Chat List */}
-      <ScrollArea className="min-h-0 flex-1">
-        {filteredUsers.length === 0 && <p className="px-2 py-3 text-sm text-slate-500">No people found.</p>}
-        {filteredUsers.map(user => (
-          <div
-            key={user.id}
-            className={`mb-1 flex items-center gap-3 rounded-xl px-3 py-2.5 transition ${
-              selectedUser?.id === user.id ? 'bg-emerald-100' : 'hover:bg-gray-100'
-            }`}
-          >
-            {/* Avatar (profile popover trigger) */}
-            <Popover
-              open={openUserPopover === user.id}
-              onOpenChange={open => setOpenUserPopover(open ? user.id : null)}
-            >
-              <PopoverTrigger asChild>
-                <div
-                  onClick={e => {
-                    e.stopPropagation(); // prevent triggering onSelect
-                    setOpenUserPopover(user.id);
-                  }}
-                >
-                  <Avatar>
-                    {imageMap[user.id] ? (
-                      <AvatarImage src={imageMap[user.id]} />
-                    ) : (
-                      <AvatarFallback>{user.username[0]}</AvatarFallback>
-                    )}
-                  </Avatar>
-                </div>
-              </PopoverTrigger>
-
-              <PopoverContent
-                className="z-50 p-0 bg-transparent border-none shadow-none"
-                align="start"
-                side="right"
-                sideOffset={8}
-              >
-                <div className="w-[min(350px,calc(100vw-24px))] bg-white rounded-xl shadow-xl p-4">
-                  <h2 className="text-lg font-semibold text-gray-800 mb-1">
-                    {user.username}
-                  </h2>
-                  <p className="text-sm text-gray-500 mb-2">{user.email || 'No email available'}</p>
-                  <p className="text-sm text-gray-700">
-                    {user.bio || 'No bio available'}
-                  </p>
-                </div>
-              </PopoverContent>
-            </Popover>
-
-            <button type="button" onClick={() => onSelect(user)} aria-current={selectedUser?.id === user.id ? true : undefined}
-              className="min-w-0 flex-1 cursor-pointer truncate py-2 text-left text-sm font-medium text-slate-800">
-              {user.username}
+      <div className="shrink-0 px-3.5 pb-1.5">
+        <label className="flex h-10 items-center gap-2.5 rounded-2xl bg-raised px-4 text-dim focus-within:ring-2 focus-within:ring-violet">
+          <Search size={17} aria-hidden="true" />
+          <input
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            placeholder="Search"
+            aria-label="Search people"
+            className="min-w-0 flex-1 bg-transparent text-sm text-ink outline-none"
+          />
+          {query && (
+            <button type="button" aria-label="Clear search" onClick={() => setQuery('')}>
+              <X size={16} />
             </button>
-          </div>
-        ))}
-      </ScrollArea>
+          )}
+        </label>
+        <div className="mt-3 flex gap-2">
+          {(['All', 'Unread', 'Online'] as const).map((name) => (
+            <button
+              key={name}
+              type="button"
+              onClick={() => setFilter(name)}
+              aria-pressed={filter === name}
+              className={`rounded-full px-3.5 py-1 text-[13px] ${filter === name ? 'bg-soft font-semibold text-violet' : 'bg-raised text-dim'}`}
+            >
+              {name}
+            </button>
+          ))}
+        </div>
+      </div>
 
-      {/* Image Modals */}
-      <ProfileImageModal
-        imageUrl={imageUrl}
-        username={profileData?.username || ''}
-        open={showImageModal}
-        onClose={() => setShowImageModal(false)}
-        onUpload={handleRawFileSelection}
-        onDelete={handleImageDelete}
-      />
-      <ImageCropModal
-        imageSrc={selectedImage}
-        open={showCropModal}
-        onClose={() => setShowCropModal(false)}
-        onCropComplete={handleImageUpload}
-      />
+      <ul className="min-h-0 flex-1 overflow-y-auto px-2 py-1.5">
+        {rows.map((user) => {
+          const item = activity(user.id);
+          const unread = conversations[user.id]?.unread ?? 0;
+          const missed = item?.call && !item.call.answered && !item.call.outgoing;
+          return (
+            <li key={user.id}>
+              <button
+                type="button"
+                onClick={() => onSelect(user.id)}
+                aria-current={activeId === user.id || undefined}
+                className={`flex w-full items-center gap-3 rounded-2xl px-2.5 py-2.5 text-left ${activeId === user.id ? 'bg-soft' : 'hover:bg-raised/60'}`}
+              >
+                <UserAvatar user={user} online={online.includes(user.id)} />
+                <span className="min-w-0 flex-1">
+                  <span className="flex items-baseline justify-between gap-2">
+                    <span className="truncate text-[15px] font-semibold">{user.username}</span>
+                    {item && <span className="shrink-0 text-xs text-dim">{formatListTime(item.time)}</span>}
+                  </span>
+                  <span className="mt-0.5 flex items-center gap-1 text-[13px] text-dim">
+                    {typing.includes(user.id) ? (
+                      <span className="truncate font-medium text-violet">typing…</span>
+                    ) : item?.call ? (
+                      <span className={`truncate ${missed ? 'text-[#ff7b93]' : ''}`}>{describeCall(item.call)}</span>
+                    ) : item?.message ? (
+                      <>
+                        {item.message.senderId === myId && <Ticks message={item.message} />}
+                        <span className="truncate">{previewText(item.message.content)}</span>
+                      </>
+                    ) : (
+                      <span className="truncate">{user.bio || 'Tap to say hello'}</span>
+                    )}
+                    {unread > 0 && (
+                      <span className="ml-auto grid h-5 min-w-5 shrink-0 place-items-center rounded-full bg-violet px-1.5 text-[11px] font-bold text-white">
+                        {unread}
+                      </span>
+                    )}
+                  </span>
+                </span>
+              </button>
+            </li>
+          );
+        })}
+        {rows.length === 0 && (
+          <li className="px-4 py-10 text-center text-sm text-dim">
+            {text ? 'No people found.' : filter === 'Unread' ? 'No unread chats.' : filter === 'Online' ? 'Nobody is online.' : 'No chats yet.'}
+            {!text && filter === 'All' && (
+              <button type="button" onClick={onNewChat} className="accent-fill mx-auto mt-3 block rounded-full px-5 py-2 font-semibold text-white">
+                Start a chat
+              </button>
+            )}
+          </li>
+        )}
+      </ul>
     </div>
   );
 }

@@ -1,167 +1,412 @@
-﻿import { useEffect, useRef, useState } from 'react';
+﻿import { useCallback, useEffect, useRef, useState } from 'react';
 import { SignalingSocket, type SignalMessage } from '@/lib/SignalingSocket';
+import { startRingtone } from '@/lib/ringtone';
 
-export function useWebRTC(userId: string) {
-  const socket = useRef<SignalingSocket | null>(null);
-  const peer = useRef<RTCPeerConnection | null>(null);
-  const media = useRef<MediaStream | null>(null);
-  const partner = useRef('');
-  const offer = useRef<SignalMessage | null>(null);
-  const candidates = useRef<RTCIceCandidateInit[]>([]);
-  const [incomingCall, setIncomingCall] = useState<SignalMessage | null>(null);
+export type CallPhase = 'outgoing' | 'incoming' | 'connecting' | 'connected' | 'reconnecting' | 'ended';
+
+export interface CallState {
+  phase: CallPhase;
+  peerId: number;
+  video: boolean;
+  note: string;
+}
+
+interface Session {
+  callId: string;
+  peerId: number;
+  video: boolean;
+  caller: boolean;
+  offer?: RTCSessionDescriptionInit;
+  connection?: RTCPeerConnection;
+  stream?: MediaStream;
+  candidates: RTCIceCandidateInit[];
+}
+
+const ICE_SERVERS: RTCIceServer[] = [{ urls: 'stun:stun.l.google.com:19302' }];
+
+function mediaError(error: unknown) {
+  if (!navigator.mediaDevices) return 'This browser blocks the microphone on this address.';
+  const name = (error as { name?: string } | null)?.name;
+  if (name === 'NotAllowedError') return 'Allow microphone and camera access, then try again.';
+  if (name === 'NotFoundError') return 'No microphone was found.';
+  return 'The microphone or camera is not available.';
+}
+
+async function openMedia(video: boolean) {
+  const audio = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+  if (video) {
+    try {
+      return await navigator.mediaDevices.getUserMedia({ audio, video: { facingMode: 'user' } });
+    } catch (error) {
+      if ((error as { name?: string }).name === 'NotAllowedError') throw error;
+    }
+  }
+  return navigator.mediaDevices.getUserMedia({ audio });
+}
+
+export function useWebRTC(myId: number) {
+  const [call, setCall] = useState<CallState | null>(null);
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
-  const [isCallActive, setIsCallActive] = useState(false);
-  const [callError, setCallError] = useState('');
+  const [muted, setMuted] = useState(false);
+  const [cameraOff, setCameraOff] = useState(false);
+  const [seconds, setSeconds] = useState(0);
+  const [error, setError] = useState('');
 
-  function send(type: SignalMessage['type'], details: Partial<SignalMessage> = {}) {
-    socket.current?.send({ type, from: userId, to: partner.current, ...details });
-  }
+  const socket = useRef<SignalingSocket | null>(null);
+  const session = useRef<Session | null>(null);
+  const timeout = useRef(0);
+  const endedTimer = useRef(0);
+  const stopRing = useRef<() => void>(() => {});
+  const facing = useRef<'user' | 'environment'>('user');
 
-  function endCall(notify = true) {
-    if (notify && partner.current) send('end');
-    partner.current = '';
-    offer.current = null;
-    candidates.current = [];
-    peer.current?.close();
-    peer.current = null;
-    media.current?.getTracks().forEach(track => track.stop());
-    media.current = null;
-    setIncomingCall(null);
+  const signal = useCallback((type: SignalMessage['type'], target: Session, extra: Partial<SignalMessage> = {}) => {
+    socket.current?.send({ type, callId: target.callId, to: String(target.peerId), ...extra });
+  }, []);
+
+  const silence = useCallback(() => {
+    stopRing.current();
+    stopRing.current = () => {};
+  }, []);
+
+  const finish = useCallback((note: string) => {
+    const current = session.current;
+    if (!current) return;
+    session.current = null;
+    silence();
+    window.clearTimeout(timeout.current);
+    current.connection?.close();
+    current.stream?.getTracks().forEach((track) => track.stop());
     setLocalStream(null);
     setRemoteStream(null);
-    setIsCallActive(false);
-  }
+    setMuted(false);
+    setCameraOff(false);
+    setCall({ phase: 'ended', peerId: current.peerId, video: current.video, note });
+    window.clearTimeout(endedTimer.current);
+    endedTimer.current = window.setTimeout(() => setCall(null), 2200);
+  }, [silence]);
 
-  async function setRemote(connection: RTCPeerConnection, description: RTCSessionDescriptionInit) {
-    await connection.setRemoteDescription(description);
-    const queued = candidates.current.splice(0);
-    for (const candidate of queued) await connection.addIceCandidate(candidate);
-  }
+  const hangUp = useCallback((note = 'Call ended') => {
+    if (session.current) signal('end', session.current);
+    finish(note);
+  }, [finish, signal]);
 
-  async function startPeer(video: boolean) {
-    const target = partner.current;
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video });
-    if (partner.current !== target) {
-      stream.getTracks().forEach(track => track.stop());
-      return null;
+  const expire = useCallback((delay: number, run: () => void) => {
+    window.clearTimeout(timeout.current);
+    timeout.current = window.setTimeout(run, delay);
+  }, []);
+
+  const createConnection = useCallback((current: Session, stream: MediaStream) => {
+    const connection = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+    current.connection = connection;
+    current.stream = stream;
+    stream.getTracks().forEach((track) => connection.addTrack(track, stream));
+    if (current.caller && current.video && stream.getVideoTracks().length === 0) {
+      connection.addTransceiver('video', { direction: 'recvonly' });
     }
-    media.current = stream;
     setLocalStream(stream);
-    const connection = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
-    peer.current = connection;
-    stream.getTracks().forEach(track => connection.addTrack(track, stream));
-    connection.ontrack = event => setRemoteStream(event.streams[0]);
-    let descriptionSent = false;
-    const pending: RTCIceCandidateInit[] = [];
-    connection.onicecandidate = ({ candidate }) => {
-      if (!candidate || peer.current !== connection) return;
-      if (descriptionSent) send('candidate', { candidate: candidate.toJSON() });
-      else pending.push(candidate.toJSON());
-    };
-    return {
-      connection,
-      flushCandidates() {
-        descriptionSent = true;
-        for (const candidate of pending) send('candidate', { candidate });
-      },
-    };
-  }
 
-  async function callUser(target: string, video: boolean) {
-    if (partner.current) return;
+    const remote = new MediaStream();
+    connection.ontrack = (event) => {
+      remote.addTrack(event.track);
+      setRemoteStream(new MediaStream(remote.getTracks()));
+    };
+
+    connection.onconnectionstatechange = () => {
+      if (session.current !== current) return;
+      if (connection.connectionState === 'connected') {
+        window.clearTimeout(timeout.current);
+        silence();
+        setCall((state) => state && { ...state, phase: 'connected', note: '' });
+      } else if (connection.connectionState === 'disconnected' || connection.connectionState === 'failed') {
+        setCall((state) => state && { ...state, phase: 'reconnecting' });
+        expire(20000, () => hangUp('Connection lost'));
+        if (current.caller && connection.connectionState === 'failed') {
+          void (async () => {
+            const offer = await connection.createOffer({ iceRestart: true });
+            await connection.setLocalDescription(offer);
+            signal('offer', current, { sdp: offer, isVideoCall: current.video });
+          })().catch(() => {});
+        }
+      }
+    };
+    return connection;
+  }, [expire, hangUp, signal, silence]);
+
+  const sendDescription = useCallback(
+    async (current: Session, connection: RTCPeerConnection, type: 'offer' | 'answer') => {
+      const queued: RTCIceCandidateInit[] = [];
+      let sent = false;
+      connection.onicecandidate = ({ candidate }) => {
+        if (!candidate || session.current !== current) return;
+        if (sent) signal('candidate', current, { candidate: candidate.toJSON() });
+        else queued.push(candidate.toJSON());
+      };
+      const description = type === 'offer' ? await connection.createOffer() : await connection.createAnswer();
+      await connection.setLocalDescription(description);
+      if (session.current !== current) return;
+      signal(type, current, { sdp: description, isVideoCall: current.video });
+      sent = true;
+      for (const candidate of queued) signal('candidate', current, { candidate });
+    },
+    [signal]
+  );
+
+  const applyRemote = async (current: Session, description: RTCSessionDescriptionInit) => {
+    await current.connection?.setRemoteDescription(description);
+    for (const candidate of current.candidates.splice(0)) {
+      await current.connection?.addIceCandidate(candidate);
+    }
+  };
+
+  const callUser = useCallback(async (peerId: number, video: boolean) => {
+    if (session.current) return;
+    setError('');
     if (!socket.current?.ready) {
-      setCallError('Calling is connecting. Try again in a moment.');
+      setError('Calling is reconnecting. Try again in a moment.');
       return;
     }
-    setCallError('');
-    partner.current = target;
+    const current: Session = {
+      callId: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      peerId,
+      video,
+      caller: true,
+      candidates: [],
+    };
+    session.current = current;
+    window.clearTimeout(endedTimer.current);
+    setSeconds(0);
+    setCall({ phase: 'outgoing', peerId, video, note: 'Calling…' });
+
+    let stream: MediaStream;
     try {
-      const session = await startPeer(video);
-      if (!session) return;
-      const { connection } = session;
-      const description = await connection.createOffer();
-      await connection.setLocalDescription(description);
-      if (peer.current !== connection) return;
-      send('offer', { sdp: description, isVideoCall: video });
-      session.flushCandidates();
-      setIsCallActive(true);
-    } catch {
-      endCall(false);
-      setCallError('Could not start the call. Check microphone and camera permissions.');
+      stream = await openMedia(video);
+    } catch (failure) {
+      if (session.current === current) {
+        session.current = null;
+        setCall(null);
+        setError(mediaError(failure));
+      }
+      return;
     }
-  }
+    if (session.current !== current) {
+      stream.getTracks().forEach((track) => track.stop());
+      return;
+    }
 
-  async function acceptCall() {
-    const pending = offer.current;
-    if (!pending?.sdp) return;
-    offer.current = null;
-    setIncomingCall(null);
     try {
-      const session = await startPeer(pending.isVideoCall === true);
-      if (!session) return;
-      const { connection } = session;
-      await setRemote(connection, pending.sdp);
-      const description = await connection.createAnswer();
-      await connection.setLocalDescription(description);
-      if (peer.current !== connection) return;
-      send('answer', { sdp: description });
-      session.flushCandidates();
-      setIsCallActive(true);
+      const connection = createConnection(current, stream);
+      stopRing.current = startRingtone(false);
+      await sendDescription(current, connection, 'offer');
+      expire(45000, () => {
+        signal('missed', current);
+        finish('No answer');
+      });
     } catch {
-      send('rejected');
-      endCall(false);
-      setCallError('Could not accept the call. Check microphone and camera permissions.');
+      hangUp('Could not start the call');
     }
-  }
+  }, [createConnection, expire, finish, hangUp, sendDescription, signal]);
 
-  function rejectCall() {
-    if (partner.current) send('rejected');
-    endCall(false);
-  }
+  const acceptCall = useCallback(async () => {
+    const current = session.current;
+    if (!current?.offer || current.connection) return;
+    silence();
+    setCall((state) => state && { ...state, phase: 'connecting', note: 'Connecting…' });
+    expire(30000, () => hangUp('Could not connect'));
 
-  useEffect(() => {
-    if (!userId) return;
+    let stream: MediaStream;
+    try {
+      stream = await openMedia(current.video);
+    } catch (failure) {
+      if (session.current === current) {
+        signal('rejected', current);
+        finish(mediaError(failure));
+      }
+      return;
+    }
+    if (session.current !== current) {
+      stream.getTracks().forEach((track) => track.stop());
+      return;
+    }
 
-    const signaling = new SignalingSocket(userId, async message => {
-      if (message.type === 'offer') {
-        if (partner.current) {
-          if (message.from !== partner.current) {
-            signaling.send({ type: 'rejected', from: userId, to: message.from });
-          }
-          return;
+    try {
+      const connection = createConnection(current, stream);
+      await applyRemote(current, current.offer);
+      await sendDescription(current, connection, 'answer');
+    } catch {
+      hangUp('Could not connect');
+    }
+  }, [createConnection, expire, finish, hangUp, sendDescription, signal, silence]);
+
+  const rejectCall = useCallback(() => {
+    if (session.current) signal('rejected', session.current);
+    finish('Call declined');
+  }, [finish, signal]);
+
+  const handleSignal = useCallback(async (message: SignalMessage) => {
+    const from = Number(message.from);
+    const current = session.current;
+
+    if (message.type === 'offer' && message.sdp) {
+      if (current?.callId === message.callId) {
+        if (current.connection) {
+          await applyRemote(current, message.sdp);
+          await sendDescription(current, current.connection, 'answer');
         }
-        setCallError('');
-        partner.current = message.from;
-        offer.current = message;
-        setIncomingCall(message);
         return;
       }
-
-      if (message.from !== partner.current) return;
-      try {
-        const connection = peer.current;
-        if (message.type === 'answer' && message.sdp && connection) {
-          await setRemote(connection, message.sdp);
-        } else if (message.type === 'candidate' && message.candidate) {
-          if (connection?.remoteDescription) await connection.addIceCandidate(message.candidate);
-          else candidates.current.push(message.candidate);
-        } else if (message.type === 'end' || message.type === 'rejected') {
-          endCall(false);
-        }
-      } catch {
-        endCall();
-        setCallError('The call could not connect.');
+      const incoming: Session = {
+        callId: message.callId,
+        peerId: from,
+        video: message.isVideoCall === true,
+        caller: false,
+        offer: message.sdp,
+        candidates: [],
+      };
+      if (current) {
+        signal('busy', incoming);
+        return;
       }
-    });
+      session.current = incoming;
+      window.clearTimeout(endedTimer.current);
+      setError('');
+      setSeconds(0);
+      setCall({ phase: 'incoming', peerId: from, video: incoming.video, note: '' });
+      stopRing.current = startRingtone(true);
+      signal('ringing', incoming);
+      expire(50000, () => finish('Missed call'));
+      return;
+    }
 
+    if (!current || message.callId !== current.callId || from !== current.peerId) return;
+
+    switch (message.type) {
+      case 'ringing':
+        setCall((state) => (state?.phase === 'outgoing' ? { ...state, note: 'Ringing…' } : state));
+        break;
+      case 'answer':
+        if (message.sdp && current.caller && current.connection?.signalingState === 'have-local-offer') {
+          silence();
+          setCall((state) => (state?.phase === 'outgoing' ? { ...state, phase: 'connecting', note: 'Connecting…' } : state));
+          if (current.connection.connectionState !== 'connected') expire(30000, () => hangUp('Could not connect'));
+          await applyRemote(current, message.sdp);
+        }
+        break;
+      case 'candidate':
+        if (!message.candidate) break;
+        if (current.connection?.remoteDescription) await current.connection.addIceCandidate(message.candidate);
+        else current.candidates.push(message.candidate);
+        break;
+      case 'end':
+        finish(current.connection || current.caller ? 'Call ended' : 'Missed call');
+        break;
+      case 'missed':
+        finish('Missed call');
+        break;
+      case 'rejected':
+        finish('Call declined');
+        break;
+      case 'busy':
+        finish('On another call');
+        break;
+      case 'unavailable':
+        finish('User is offline');
+        break;
+      case 'handled':
+        if (!current.connection) {
+          silence();
+          window.clearTimeout(timeout.current);
+          session.current = null;
+          setCall(null);
+        }
+        break;
+    }
+  }, [expire, finish, hangUp, sendDescription, signal, silence]);
+
+  const handler = useRef(handleSignal);
+  handler.current = handleSignal;
+
+  useEffect(() => {
+    const token = localStorage.getItem('token');
+    if (!myId || !token) return;
+    const signaling = new SignalingSocket(token, (message) => {
+      void handler.current(message).catch(() => hangUp('The call could not connect'));
+    });
     socket.current = signaling;
+
+    const leave = () => {
+      if (session.current) signal('end', session.current);
+    };
+    window.addEventListener('pagehide', leave);
+
     return () => {
-      endCall();
+      window.removeEventListener('pagehide', leave);
+      if (session.current) hangUp();
       signaling.close();
       socket.current = null;
     };
-  }, [userId]);
+  }, [myId, hangUp, signal]);
 
-  return { localStream, remoteStream, isCallActive, incomingCall, callError, callUser, acceptCall, endCall, rejectCall };
+  useEffect(() => {
+    if (call?.phase !== 'connected' && call?.phase !== 'reconnecting') return;
+    const timer = window.setInterval(() => setSeconds((value) => value + 1), 1000);
+    return () => window.clearInterval(timer);
+  }, [call?.phase]);
+
+  const toggleMute = useCallback(() => {
+    const tracks = session.current?.stream?.getAudioTracks() ?? [];
+    setMuted((value) => {
+      tracks.forEach((track) => (track.enabled = value));
+      return !value;
+    });
+  }, []);
+
+  const toggleCamera = useCallback(() => {
+    const tracks = session.current?.stream?.getVideoTracks() ?? [];
+    setCameraOff((value) => {
+      tracks.forEach((track) => (track.enabled = value));
+      return !value;
+    });
+  }, []);
+
+  const switchCamera = useCallback(async () => {
+    const current = session.current;
+    const old = current?.stream?.getVideoTracks()[0];
+    if (!current?.stream || !current.connection || !old) return;
+    const next = facing.current === 'user' ? 'environment' : 'user';
+    old.stop();
+    let track: MediaStreamTrack;
+    try {
+      track = (await navigator.mediaDevices.getUserMedia({ video: { facingMode: { exact: next } } })).getVideoTracks()[0];
+      facing.current = next;
+    } catch {
+      track = (await navigator.mediaDevices.getUserMedia({ video: { facingMode: facing.current } })).getVideoTracks()[0];
+    }
+    if (session.current !== current) {
+      track.stop();
+      return;
+    }
+    await current.connection.getSenders().find((sender) => sender.track === old)?.replaceTrack(track);
+    current.stream.removeTrack(old);
+    current.stream.addTrack(track);
+    setLocalStream(new MediaStream(current.stream.getTracks()));
+  }, []);
+
+  return {
+    call,
+    localStream,
+    remoteStream,
+    muted,
+    cameraOff,
+    seconds,
+    error,
+    clearError: useCallback(() => setError(''), []),
+    callUser,
+    acceptCall,
+    rejectCall,
+    hangUp: useCallback(() => hangUp(), [hangUp]),
+    toggleMute,
+    toggleCamera,
+    switchCamera,
+  };
 }

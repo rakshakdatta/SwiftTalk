@@ -85,6 +85,9 @@ public class UserServiceImpl implements UserService {
             throw new RuntimeException("Current password is incorrect");
         }
 
+        if (request.getNewPassword() == null || request.getNewPassword().length() < 6) {
+            throw new RuntimeException("Use a password with at least 6 characters");
+        }
         String encoded = passwordEncoder.encode(request.getNewPassword());
         user.setPassword(encoded);
         userRepository.save(user);

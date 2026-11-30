@@ -1,72 +1,60 @@
+import { BACKEND_URL } from './backend';
+
 export type SignalMessage = {
-  type: 'offer' | 'answer' | 'candidate' | 'end' | 'missed' | 'rejected';
-  from: string;
-  to: string;
+  type: 'offer' | 'ringing' | 'answer' | 'candidate' | 'end' | 'missed' | 'rejected' | 'busy' | 'unavailable' | 'handled';
+  callId: string;
+  from?: string;
+  to?: string;
   sdp?: RTCSessionDescriptionInit;
   candidate?: RTCIceCandidateInit;
   isVideoCall?: boolean;
 };
 
-type SignalCallback = (msg: SignalMessage) => void;
-
 export class SignalingSocket {
-  private socket: (WebSocket | null) = null;
-  private onMessageCallback!: SignalCallback;
+  private socket: WebSocket | null = null;
+  private queue: string[] = [];
+  private retryTimer = 0;
+  private pingTimer = 0;
+  private attempts = 0;
+  private closed = false;
 
-  constructor(userId: string, callback: SignalCallback) {
-    if (!userId || userId === 'null' || userId === 'undefined') {
-      throw new Error('[SignalingSocket] ❌ Invalid userId provided');
-    }
-
-    this.onMessageCallback = callback;
-
-    const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
-    const url = `${protocol}://localhost:8080/signaling?userId=${userId}`;
-    this.socket = new WebSocket(url);
-
-
-    console.log('[SignalingSocket] 🔌 Connecting to:', url);
-
-    this.socket.onopen = () => {
-      console.log('[SignalingSocket] ✅ Connected to signaling server');
-    };
-
-    this.socket.onmessage = (event) => {
-      try {
-        const msg: SignalMessage = JSON.parse(event.data);
-        console.log('[SignalingSocket] 📥 Received:', msg);
-        this.onMessageCallback(msg);
-      } catch (e) {
-        console.error('[SignalingSocket] ❌ Failed to parse message:', event.data, e);
-      }
-    };
-
-    this.socket.onerror = (err) => {
-      console.error('[SignalingSocket] ⚠️ Socket error:', err);
-    };
-
-    this.socket.onclose = () => {
-      console.warn('[SignalingSocket] 🔌 Disconnected from signaling server');
-    };
+  constructor(private token: string, private onMessage: (message: SignalMessage) => void) {
+    this.connect();
   }
 
-  send(msg: SignalMessage) {
-    if (this.socket && this.socket.readyState === WebSocket.OPEN) {
-      this.socket.send(JSON.stringify(msg));
-      console.log('[SignalingSocket] 📤 Sent:', msg);
-    } else {
-      console.warn('[SignalingSocket] ⚠️ Cannot send — WebSocket not open:', msg);
-    }
+  get ready() {
+    return this.socket?.readyState === WebSocket.OPEN;
+  }
+
+  send(message: SignalMessage) {
+    const payload = JSON.stringify(message);
+    if (this.ready) this.socket?.send(payload);
+    else this.queue.push(payload);
   }
 
   close() {
-    if (this.socket && this.socket.readyState !== WebSocket.CLOSED) {
-      this.socket.close();
-      console.log('[SignalingSocket] ❌ Socket closed by client');
-    }
+    this.closed = true;
+    window.clearTimeout(this.retryTimer);
+    window.clearInterval(this.pingTimer);
+    this.socket?.close();
   }
 
-  get ready(): boolean {
-    return !!this.socket && this.socket.readyState === WebSocket.OPEN;
+  private connect() {
+    const url = `${BACKEND_URL.replace(/^http/, 'ws')}/signaling?token=${encodeURIComponent(this.token)}`;
+    const socket = new WebSocket(url);
+    this.socket = socket;
+
+    socket.onopen = () => {
+      this.attempts = 0;
+      for (const payload of this.queue.splice(0)) socket.send(payload);
+      this.pingTimer = window.setInterval(() => socket.send('{"type":"ping"}'), 25000);
+    };
+    socket.onmessage = (event) => this.onMessage(JSON.parse(event.data) as SignalMessage);
+    socket.onclose = (event) => {
+      window.clearInterval(this.pingTimer);
+      if (this.closed || event.code === 1008) return;
+      this.attempts += 1;
+      this.retryTimer = window.setTimeout(() => this.connect(), Math.min(this.attempts * 1000, 5000));
+    };
   }
 }

@@ -5,6 +5,10 @@ import java.util.List;
 import java.util.Map;
 
 import org.springframework.beans.factory.annotation.Autowired;
+import com.SwiftTalk.entity.User;
+import org.springframework.http.HttpStatus;
+import org.springframework.security.core.Authentication;
+import org.springframework.web.server.ResponseStatusException;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -45,7 +49,8 @@ public class UserController {
 
     // 🔹 Update username
     @PutMapping("/{id}/username")
-    public ResponseEntity<String> updateUsername(@PathVariable Long id, @RequestBody Map<String, String> body) {
+    public ResponseEntity<String> updateUsername(@PathVariable Long id, Authentication authentication, @RequestBody Map<String, String> body) {
+        requireSelf(id, authentication);
         String username = body.get("username");
         if (username == null || username.isBlank()) {
             return ResponseEntity.badRequest().body("Username is required");
@@ -56,7 +61,8 @@ public class UserController {
 
     // 🔹 Update bio/status
     @PutMapping("/{id}/bio")
-    public ResponseEntity<String> updateBio(@PathVariable Long id, @RequestBody Map<String, String> body) {
+    public ResponseEntity<String> updateBio(@PathVariable Long id, Authentication authentication, @RequestBody Map<String, String> body) {
+        requireSelf(id, authentication);
         String bio = body.get("bio");
         userService.updateBio(id, bio);
         return ResponseEntity.ok("Bio updated successfully");
@@ -64,14 +70,16 @@ public class UserController {
 
     // 🔹 Change password
     @PutMapping("/{id}/password")
-    public ResponseEntity<String> updatePassword(@PathVariable Long id, @RequestBody UpdatePasswordRequest request) {
+    public ResponseEntity<String> updatePassword(@PathVariable Long id, Authentication authentication, @RequestBody UpdatePasswordRequest request) {
+        requireSelf(id, authentication);
         userService.updatePassword(id, request);
         return ResponseEntity.ok("Password updated successfully");
     }
 
     // 🔹 Upload or replace profile image
     @PostMapping("/{id}/profile-image")
-    public ResponseEntity<String> uploadProfileImage(@PathVariable Long id, @RequestParam("file") MultipartFile file) throws IOException {
+    public ResponseEntity<String> uploadProfileImage(@PathVariable Long id, Authentication authentication, @RequestParam("file") MultipartFile file) throws IOException {
+        requireSelf(id, authentication);
         if (file.isEmpty()) {
             return ResponseEntity.badRequest().body("File is empty");
         }
@@ -92,7 +100,8 @@ public class UserController {
 
     // 🔹 Delete profile image
     @DeleteMapping("/{id}/profile-image")
-    public ResponseEntity<String> deleteProfileImage(@PathVariable Long id) {
+    public ResponseEntity<String> deleteProfileImage(@PathVariable Long id, Authentication authentication) {
+        requireSelf(id, authentication);
         userService.removeProfileImage(id);
         return ResponseEntity.ok("Profile image deleted successfully");
     }
@@ -108,6 +117,12 @@ public class UserController {
             return ResponseEntity.ok().headers(headers).body(image);
         } else {
             return ResponseEntity.notFound().build();
+        }
+    }
+
+    private void requireSelf(Long id, Authentication authentication) {
+        if (!((User) authentication.getPrincipal()).getId().equals(id)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN);
         }
     }
 }

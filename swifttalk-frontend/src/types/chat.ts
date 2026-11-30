@@ -3,23 +3,39 @@ export interface User {
   username: string;
   hasProfileImage: boolean;
   email: string;
-  bio: string;
-  profileImageUrl?: string;
+  bio: string | null;
 }
 
 export interface Message {
-  id?: number;              // from backend after save
-  clientId?: string;        // frontend-only for dedup and keying
+  id?: number;
+  clientId?: string;
   senderId: number;
   receiverId: number;
   content: string;
-  timestamp: string;        // ISO format (e.g., 2025-05-15T18:21:00Z)
+  timestamp: string;
+  read?: boolean;
+  failed?: boolean;
 }
 
-export interface FileUploadResponse {
-  fileId: string;
+export interface Conversation {
+  partnerId: number;
+  lastMessage: Message;
+  unread: number;
+}
+
+export interface FileMeta {
   fileName: string;
   mimeType: string;
-  url: string;
-  expiresAt: string;
+  size: number;
+}
+
+export interface CallEntry {
+  id: number;
+  partnerId: number;
+  outgoing: boolean;
+  video: boolean;
+  answered: boolean;
+  declined: boolean;
+  durationInSeconds: number;
+  timestamp: string;
 }

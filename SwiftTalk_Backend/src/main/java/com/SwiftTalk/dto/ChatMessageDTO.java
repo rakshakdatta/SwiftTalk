@@ -10,4 +10,5 @@ public class ChatMessageDTO {
     private String content;
     private Long chatRoomId;
     private String timestamp;
+    private String clientId;
 }

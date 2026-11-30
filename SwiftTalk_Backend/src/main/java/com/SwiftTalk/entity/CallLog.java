@@ -47,6 +47,11 @@ public class CallLog {
 
     private LocalDateTime timestamp;
 
+    @Column(length = 64)
+    private String callId;
+
+    private LocalDateTime answeredAt;
+
     public enum CallStatus {
         STARTED,
         MISSED,

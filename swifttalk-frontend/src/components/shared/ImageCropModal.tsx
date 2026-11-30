@@ -33,11 +33,11 @@ export default function ImageCropModal({ imageSrc, open, onClose, onCropComplete
 
   return (
     <Dialog open={open} onOpenChange={onClose}>
-      <DialogContent className="w-full max-w-lg h-[500px] bg-white">
+      <DialogContent className="w-full max-w-lg h-[500px] bg-panel">
         <DialogHeader>
           <DialogTitle className="text-center">Crop Image</DialogTitle>
         </DialogHeader>
-        <div className="relative w-full h-[300px] bg-gray-100">
+        <div className="relative w-full h-[300px] bg-night">
           <Cropper
             image={imageSrc}
             crop={crop}

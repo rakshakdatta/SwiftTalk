@@ -6,6 +6,8 @@ import java.util.UUID;
 
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.redis.core.RedisTemplate;
+import java.nio.charset.StandardCharsets;
+import org.springframework.http.ContentDisposition;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -112,7 +114,8 @@ public class FileTransferController {
             };
 
             return ResponseEntity.ok()
-                    .header(HttpHeaders.CONTENT_DISPOSITION, disposition + "; filename=\"" + filename + "\"")
+                    .header(HttpHeaders.CONTENT_DISPOSITION, ContentDisposition.builder(disposition)
+                            .filename(filename, StandardCharsets.UTF_8).build().toString())
                     .contentType(MediaType.parseMediaType(contentType))
                     .body(fileBytes);
 

@@ -13,4 +13,5 @@ public class MessageResponse {
     private Long chatRoomId;
     private boolean isRead;
     private LocalDateTime timestamp;
+    private String clientId;
 }

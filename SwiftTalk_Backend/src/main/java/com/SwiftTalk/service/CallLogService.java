@@ -2,11 +2,11 @@ package com.SwiftTalk.service;
 
 import java.util.List;
 
-import com.SwiftTalk.dto.CallLogDTO;
+import com.SwiftTalk.dto.CallEntry;
 
 public interface CallLogService {
 
-    void saveCallLog(CallLogDTO dto);
+    void record(String callId, String type, Long from, Long to, boolean video, boolean reachable);
 
-    List<CallLogDTO> getCallLogsByUser(Long userId);
+    List<CallEntry> history(Long userId);
 }

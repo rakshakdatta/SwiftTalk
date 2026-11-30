@@ -1,14 +1,19 @@
 package com.SwiftTalk.service.serviceIMPL;
 
 import java.time.LocalDateTime;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.List;
 import java.util.Optional;
 import java.util.stream.Collectors;
 
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import com.SwiftTalk.dto.ChatMessageDTO;
+import com.SwiftTalk.dto.ConversationResponse;
 import com.SwiftTalk.dto.MessageResponse;
 import com.SwiftTalk.entity.ChatRoom;
 import com.SwiftTalk.entity.ClearedChat;
@@ -81,6 +86,7 @@ public class ChatServiceImpl implements ChatService {
     }
 
     @Override
+    @Transactional
     public void clearChatHistory(Long userId, Long partnerId) {
         clearedChatRepository.deleteByUserIdAndPartnerId(userId, partnerId);
 
@@ -110,5 +116,40 @@ public class ChatServiceImpl implements ChatService {
                 messageRepository.deleteAll(messagesToDelete);
             }
         }
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public List<ConversationResponse> getConversations(Long userId) {
+        User user = userRepository.findById(userId).orElseThrow();
+        Map<Long, Optional<LocalDateTime>> clearedAt = new HashMap<>();
+        Map<Long, Message> latest = new LinkedHashMap<>();
+        Map<Long, Long> unread = new HashMap<>();
+
+        for (Message message : messageRepository.findAllInvolving(user)) {
+            boolean incoming = !message.getSender().getId().equals(userId);
+            Long partnerId = incoming ? message.getSender().getId() : message.getReceiver().getId();
+            Optional<LocalDateTime> cutoff = clearedAt.computeIfAbsent(partnerId,
+                    id -> clearedChatRepository.findByUserIdAndPartnerId(userId, id).map(ClearedChat::getClearedAt));
+            if (cutoff.isPresent() && !message.getTimestamp().isAfter(cutoff.get())) {
+                continue;
+            }
+            latest.putIfAbsent(partnerId, message);
+            if (incoming && !message.isRead()) {
+                unread.merge(partnerId, 1L, Long::sum);
+            }
+        }
+
+        return latest.entrySet().stream()
+                .map(entry -> new ConversationResponse(entry.getKey(),
+                        MessageMapper.toMessageResponse(entry.getValue()),
+                        unread.getOrDefault(entry.getKey(), 0L)))
+                .collect(Collectors.toList());
+    }
+
+    @Override
+    @Transactional
+    public int markRead(Long readerId, Long senderId) {
+        return messageRepository.markRead(readerId, senderId);
     }
 }

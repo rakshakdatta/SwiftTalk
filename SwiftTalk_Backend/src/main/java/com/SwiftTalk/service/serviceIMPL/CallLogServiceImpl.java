@@ -1,15 +1,16 @@
 package com.SwiftTalk.service.serviceIMPL;
 
+import java.time.Duration;
+import java.time.LocalDateTime;
 import java.util.List;
-import java.util.stream.Collectors;
 
-import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
-import com.SwiftTalk.dto.CallLogDTO;
+import com.SwiftTalk.dto.CallEntry;
 import com.SwiftTalk.entity.CallLog;
-import com.SwiftTalk.entity.User;
-import com.SwiftTalk.mapper.CallLogMapper;
+import com.SwiftTalk.entity.CallLog.CallStatus;
 import com.SwiftTalk.repository.CallLogRepository;
 import com.SwiftTalk.repository.UserRepository;
 import com.SwiftTalk.service.CallLogService;
@@ -17,25 +18,83 @@ import com.SwiftTalk.service.CallLogService;
 @Service
 public class CallLogServiceImpl implements CallLogService {
 
-    @Autowired
-    private CallLogRepository callLogRepository;
+    private static final int HISTORY_LIMIT = 100;
 
-    @Autowired
-    private UserRepository userRepository;
+    private final CallLogRepository callLogRepository;
+    private final UserRepository userRepository;
 
-    @Override
-    public void saveCallLog(CallLogDTO dto) {
-        User caller = userRepository.findById(dto.getCallerId()).orElseThrow();
-        User receiver = userRepository.findById(dto.getReceiverId()).orElseThrow();
-        CallLog log = CallLogMapper.fromDTO(dto, caller, receiver);
-        callLogRepository.save(log);
+    public CallLogServiceImpl(CallLogRepository callLogRepository, UserRepository userRepository) {
+        this.callLogRepository = callLogRepository;
+        this.userRepository = userRepository;
     }
 
     @Override
-    public List<CallLogDTO> getCallLogsByUser(Long userId) {
-        User user = userRepository.findById(userId).orElseThrow();
-        return callLogRepository.findByCaller(user).stream()
-                .map(CallLogMapper::toDTO)
-                .collect(Collectors.toList());
+    @Transactional
+    public void record(String callId, String type, Long from, Long to, boolean video, boolean reachable) {
+        if (callId == null || callId.isBlank() || callId.length() > 64) {
+            return;
+        }
+        CallLog call = callLogRepository.findFirstByCallId(callId).orElse(null);
+
+        if (type.equals("offer")) {
+            if (call == null) {
+                callLogRepository.save(CallLog.builder()
+                        .callId(callId)
+                        .caller(userRepository.findById(from).orElseThrow())
+                        .receiver(userRepository.findById(to).orElseThrow())
+                        .isVideoCall(video)
+                        .status(reachable ? CallStatus.STARTED : CallStatus.MISSED)
+                        .timestamp(LocalDateTime.now())
+                        .build());
+            }
+            return;
+        }
+        if (call == null || !involves(call, from, to)) {
+            return;
+        }
+        switch (type) {
+            case "answer" -> {
+                if (call.getAnsweredAt() == null) {
+                    call.setAnsweredAt(LocalDateTime.now());
+                }
+            }
+            case "end" -> {
+                if (call.getAnsweredAt() == null) {
+                    call.setStatus(CallStatus.MISSED);
+                } else {
+                    call.setStatus(CallStatus.ENDED);
+                    call.setDurationInSeconds(
+                            (int) Duration.between(call.getAnsweredAt(), LocalDateTime.now()).toSeconds());
+                }
+            }
+            case "missed", "busy" -> call.setStatus(CallStatus.MISSED);
+            case "rejected" -> call.setStatus(CallStatus.DECLINED);
+            default -> {
+            }
+        }
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public List<CallEntry> history(Long userId) {
+        return callLogRepository.findRecent(userId, PageRequest.of(0, HISTORY_LIMIT)).stream()
+                .map(call -> {
+                    boolean outgoing = call.getCaller().getId().equals(userId);
+                    return new CallEntry(call.getId(),
+                            outgoing ? call.getReceiver().getId() : call.getCaller().getId(),
+                            outgoing,
+                            call.isVideoCall(),
+                            call.getAnsweredAt() != null,
+                            call.getStatus() == CallStatus.DECLINED,
+                            call.getDurationInSeconds(),
+                            call.getTimestamp());
+                })
+                .toList();
+    }
+
+    private boolean involves(CallLog call, Long first, Long second) {
+        Long caller = call.getCaller().getId();
+        Long receiver = call.getReceiver().getId();
+        return (caller.equals(first) && receiver.equals(second)) || (caller.equals(second) && receiver.equals(first));
     }
 }

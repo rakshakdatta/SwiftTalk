@@ -1,146 +1,138 @@
 package com.SwiftTalk.security;
 
-import java.time.LocalDateTime;
+import java.io.IOException;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
-import org.springframework.beans.factory.annotation.Autowired;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.web.socket.CloseStatus;
 import org.springframework.web.socket.TextMessage;
-import org.springframework.web.socket.WebSocketHandler;
-import org.springframework.web.socket.WebSocketMessage;
 import org.springframework.web.socket.WebSocketSession;
+import org.springframework.web.socket.handler.ConcurrentWebSocketSessionDecorator;
+import org.springframework.web.socket.handler.TextWebSocketHandler;
+import org.springframework.web.util.UriComponentsBuilder;
 
-import com.SwiftTalk.dto.CallLogDTO;
-import com.SwiftTalk.entity.CallLog.CallStatus;
 import com.SwiftTalk.service.CallLogService;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 
 @Component
-public class SignalingHandler implements WebSocketHandler {
+public class SignalingHandler extends TextWebSocketHandler {
 
-    private final Map<String, WebSocketSession> userSessions = new ConcurrentHashMap<>();
+    private static final Logger log = LoggerFactory.getLogger(SignalingHandler.class);
+    private static final String USER_ID = "userId";
+    private static final Set<String> TYPES = Set.of("offer", "ringing", "answer", "candidate", "end", "rejected",
+            "busy", "missed");
+
+    private final Map<Long, Map<String, WebSocketSession>> users = new ConcurrentHashMap<>();
     private final ObjectMapper objectMapper = new ObjectMapper();
     private final CallLogService callLogService;
+    private final JwtTokenProvider tokenProvider;
 
-    @Autowired
-    public SignalingHandler(CallLogService callLogService) {
+    public SignalingHandler(CallLogService callLogService, JwtTokenProvider tokenProvider) {
         this.callLogService = callLogService;
+        this.tokenProvider = tokenProvider;
     }
 
     @Override
     public void afterConnectionEstablished(WebSocketSession session) throws Exception {
-        String userId = getUserId(session);
-        if (userId != null && !userId.trim().isEmpty() && !userId.equals("null") && !userId.equals("undefined")) {
-            WebSocketSession previous = userSessions.put(userId, session);
-            if (previous != null && previous.isOpen()) {
-                previous.close(CloseStatus.NORMAL);
-            }
-            System.out.println("✅ Connected: " + userId);
-        } else {
-            System.out.println("❌ Invalid or missing userId. Closing connection.");
-            session.close(CloseStatus.BAD_DATA);
+        String token = session.getUri() == null ? null
+                : UriComponentsBuilder.fromUri(session.getUri()).build().getQueryParams().getFirst("token");
+        if (token == null || !tokenProvider.validateToken(token)) {
+            session.close(CloseStatus.POLICY_VIOLATION);
+            return;
         }
+        Long userId = tokenProvider.getUserIdFromToken(token);
+        session.getAttributes().put(USER_ID, userId);
+        users.computeIfAbsent(userId, id -> new ConcurrentHashMap<>())
+                .put(session.getId(), new ConcurrentWebSocketSessionDecorator(session, 10000, 512 * 1024));
     }
 
     @Override
-    public void handleMessage(WebSocketSession session, WebSocketMessage<?> message) throws Exception {
-        String payload = message.getPayload().toString();
-        System.out.println("📡 Signal received: " + payload);
-
-        try {
-            JsonNode msg = objectMapper.readTree(payload);
-            String type = msg.has("type") ? msg.get("type").asText() : null;
-            String fromUser = msg.has("from") ? msg.get("from").asText() : null;
-            String toUser = msg.has("to") ? msg.get("to").asText() : null;
-
-            if (type == null || fromUser == null || toUser == null) {
-                System.out.println("❌ Invalid signaling message: missing fields.");
-                return;
-            }
-
-            // Auto-log certain signaling types
-            switch (type.toLowerCase()) {
-                case "offer":
-                    logCall(fromUser, toUser, CallStatus.STARTED);
-                    break;
-                case "end":
-                    logCall(fromUser, toUser, CallStatus.ENDED);
-                    break;
-                case "missed":
-                    logCall(fromUser, toUser, CallStatus.MISSED);
-                    break;
-                case "rejected":
-                case "declined":
-                    logCall(fromUser, toUser, CallStatus.DECLINED);
-                    break;
-                default:
-                    // no logging
-            }
-
-            // Forward signaling message to recipient
-            WebSocketSession targetSession = userSessions.get(toUser);
-            if (targetSession != null && targetSession.isOpen()) {
-                targetSession.sendMessage(new TextMessage(payload));
-                System.out.println("➡️ Forwarded " + type + " from " + fromUser + " to " + toUser);
-            } else {
-                System.out.println("❌ Target not connected: " + toUser);
-            }
-
-        } catch (Exception e) {
-            System.err.println("❌ Error processing signaling message: " + e.getMessage());
+    protected void handleTextMessage(WebSocketSession session, TextMessage message) throws Exception {
+        Long from = (Long) session.getAttributes().get(USER_ID);
+        if (from == null) {
+            return;
         }
-    }
-
-    private void logCall(String fromUser, String toUser, CallStatus status) {
-        try {
-            CallLogDTO log = new CallLogDTO();
-            log.setCallerId(Long.parseLong(fromUser));
-            log.setReceiverId(Long.parseLong(toUser));
-            log.setStatus(status);
-            log.setTimestamp(LocalDateTime.now());
-            callLogService.saveCallLog(log);
-            System.out.println("📝 CallLog saved: " + status + " from " + fromUser + " to " + toUser);
-        } catch (Exception e) {
-            System.err.println("❌ Failed to save CallLog: " + e.getMessage());
+        JsonNode parsed = objectMapper.readTree(message.getPayload());
+        if (!(parsed instanceof ObjectNode signal)) {
+            return;
         }
-    }
+        String type = signal.path("type").asText();
+        Long to = signal.path("to").asLong();
+        if (!TYPES.contains(type) || to == 0 || to.equals(from)) {
+            return;
+        }
+        signal.put("from", String.valueOf(from));
+        List<WebSocketSession> targets = sessionsOf(to);
+        record(signal.path("callId").asText(), type, from, to, signal.path("isVideoCall").asBoolean(),
+                !targets.isEmpty());
+        if (targets.isEmpty()) {
+            if (type.equals("offer")) {
+                send(users.getOrDefault(from, Map.of()).get(session.getId()), reply("unavailable", signal, to));
+            }
+            return;
+        }
+        String payload = signal.toString();
+        targets.forEach(target -> send(target, payload));
 
-    @Override
-    public void handleTransportError(WebSocketSession session, Throwable exception) {
-        System.out.println("❌ Transport Error: " + exception.getMessage());
+        if (type.equals("answer") || type.equals("rejected")) {
+            String handled = reply("handled", signal, to);
+            users.getOrDefault(from, Map.of()).forEach((id, other) -> {
+                if (!id.equals(session.getId())) {
+                    send(other, handled);
+                }
+            });
+        }
     }
 
     @Override
     public void afterConnectionClosed(WebSocketSession session, CloseStatus status) {
-        String userId = getUserId(session);
+        Long userId = (Long) session.getAttributes().get(USER_ID);
         if (userId != null) {
-            userSessions.remove(userId, session);
-            System.out.println("👋 Disconnected: " + userId);
+            users.computeIfPresent(userId, (id, sessions) -> {
+                sessions.remove(session.getId());
+                return sessions.isEmpty() ? null : sessions;
+            });
         }
     }
 
-    @Override
-    public boolean supportsPartialMessages() {
-        return false;
+    private String reply(String type, ObjectNode signal, Long from) {
+        return objectMapper.createObjectNode()
+                .put("type", type)
+                .put("callId", signal.path("callId").asText())
+                .put("from", String.valueOf(from))
+                .toString();
     }
 
-    private String getUserId(WebSocketSession session) {
+    private List<WebSocketSession> sessionsOf(Long userId) {
+        return users.getOrDefault(userId, Map.of()).values().stream().filter(WebSocketSession::isOpen).toList();
+    }
+
+    private void send(WebSocketSession session, String payload) {
+        if (session == null || !session.isOpen()) {
+            return;
+        }
         try {
-            String query = session.getUri().getQuery();
-            if (query != null) {
-                for (String param : query.split("&")) {
-                    String[] pair = param.split("=");
-                    if (pair.length == 2 && pair[0].equals("userId")) {
-                        return pair[1];
-                    }
-                }
-            }
-        } catch (Exception e) {
-            System.err.println("❌ Failed to extract userId: " + e.getMessage());
+            session.sendMessage(new TextMessage(payload));
+        } catch (IOException ex) {
+            log.warn("Could not deliver a call signal: {}", ex.getMessage());
         }
-        return null;
+    }
+
+    private void record(String callId, String type, Long from, Long to, boolean video, boolean reachable) {
+        if (type.equals("candidate") || type.equals("ringing")) {
+            return;
+        }
+        try {
+            callLogService.record(callId, type, from, to, video, reachable);
+        } catch (RuntimeException ex) {
+            log.warn("Could not save the call log: {}", ex.getMessage());
+        }
     }
 }

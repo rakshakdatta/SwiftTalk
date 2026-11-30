@@ -1,105 +1,114 @@
 package com.SwiftTalk.controller;
 
+import java.security.Principal;
+import java.time.Instant;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.http.ResponseEntity;
+import org.springframework.http.HttpStatus;
 import org.springframework.messaging.handler.annotation.MessageMapping;
 import org.springframework.messaging.handler.annotation.Payload;
-import org.springframework.messaging.handler.annotation.SendTo;
 import org.springframework.messaging.simp.SimpMessagingTemplate;
 import org.springframework.security.core.Authentication;
-import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
-import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.server.ResponseStatusException;
 
+import com.SwiftTalk.dto.ChatEvent;
 import com.SwiftTalk.dto.ChatMessageDTO;
+import com.SwiftTalk.dto.ConversationResponse;
 import com.SwiftTalk.dto.MessageResponse;
 import com.SwiftTalk.entity.User;
 import com.SwiftTalk.service.ChatService;
-import com.SwiftTalk.service.UserService;
+import com.SwiftTalk.service.PresenceService;
 
 @RestController
-@RequestMapping
 public class ChatController {
 
-    @Autowired
-    private SimpMessagingTemplate messagingTemplate;
+    private static final int MAX_LENGTH = 4000;
 
-    @Autowired
-    private UserService userService;
+    private final SimpMessagingTemplate messagingTemplate;
+    private final ChatService chatService;
+    private final PresenceService presenceService;
 
-    @Autowired
-    private ChatService chatService;
-
-    /**
-     * For public broadcast chat (if applicable)
-     */
-    @MessageMapping("/chat.send")
-    @SendTo("/topic/public")
-    public MessageResponse sendPublicMessage(@Payload ChatMessageDTO dto) {
-        return chatService.sendMessage(dto);
+    public ChatController(SimpMessagingTemplate messagingTemplate, ChatService chatService,
+            PresenceService presenceService) {
+        this.messagingTemplate = messagingTemplate;
+        this.chatService = chatService;
+        this.presenceService = presenceService;
     }
 
-    /**
-     * Private messaging endpoint over STOMP
-     */
     @MessageMapping("/chat.private")
-    public void sendPrivateMessage(@Payload ChatMessageDTO dto) {
-        // Save message
-        MessageResponse saved = chatService.sendMessage(dto);
-
-        // Find recipient's username
-        String receiverUsername = userService
-            .findById(dto.getReceiverId())
-            .getUsername();
-
-        // Send to receiver's STOMP queue
-        messagingTemplate.convertAndSendToUser(
-            receiverUsername,
-            "/queue/private",
-            saved
-        );
-
-        // Optional log for debug
-        System.out.println("📤 Sent to user [" + receiverUsername + "]: " + saved.getContent());
-    }
-
-    /**
-     * REST: Fetch messages between two users (with auth filtering)
-     */
-    @GetMapping("/messages/{senderId}/{receiverId}")
-    public ResponseEntity<List<MessageResponse>> getMessages(
-            @PathVariable Long senderId,
-            @PathVariable Long receiverId,
-            Authentication authentication
-    ) {
-        User currentUser = (User) authentication.getPrincipal();
-        Long currentUserId = currentUser.getId();
-
-        if (!currentUserId.equals(senderId) && !currentUserId.equals(receiverId)) {
-            return ResponseEntity.status(403).build();
+    public void sendPrivateMessage(@Payload ChatMessageDTO dto, Principal principal) {
+        String content = dto.getContent();
+        if (dto.getReceiverId() == null || content == null || content.isBlank() || content.length() > MAX_LENGTH) {
+            return;
         }
+        dto.setSenderId(Long.valueOf(principal.getName()));
+        dto.setChatRoomId(null);
+        dto.setTimestamp(Instant.now().toString());
 
-        Long partnerId = currentUserId.equals(senderId) ? receiverId : senderId;
-        List<MessageResponse> messages = chatService.getMessagesBetweenUsers(currentUserId, partnerId);
-        return ResponseEntity.ok(messages);
+        MessageResponse saved = chatService.sendMessage(dto);
+        saved.setClientId(dto.getClientId());
+
+        deliver(saved.getReceiverId(), "/queue/private", saved);
+        if (!saved.getReceiverId().equals(saved.getSenderId())) {
+            deliver(saved.getSenderId(), "/queue/private", saved);
+        }
     }
 
-    /**
-     * REST: Clear chat (partial view or full deletion if both cleared)
-     */
+    @MessageMapping("/chat.read")
+    public void markRead(@Payload ChatEvent event, Principal principal) {
+        Long readerId = Long.valueOf(principal.getName());
+        if (event.partnerId() != null && chatService.markRead(readerId, event.partnerId()) > 0) {
+            deliver(event.partnerId(), "/queue/read", Map.of("readerId", readerId));
+        }
+    }
+
+    @MessageMapping("/chat.typing")
+    public void typing(@Payload ChatEvent event, Principal principal) {
+        if (event.partnerId() != null) {
+            deliver(event.partnerId(), "/queue/typing",
+                    Map.of("userId", Long.valueOf(principal.getName()), "typing", event.typing()));
+        }
+    }
+
+    @GetMapping("/presence")
+    public Set<Long> presence() {
+        return presenceService.onlineUsers();
+    }
+
+    @GetMapping("/conversations")
+    public List<ConversationResponse> conversations(Authentication authentication) {
+        return chatService.getConversations(currentUserId(authentication));
+    }
+
+    @GetMapping("/messages/{senderId}/{receiverId}")
+    public List<MessageResponse> getMessages(@PathVariable Long senderId, @PathVariable Long receiverId,
+            Authentication authentication) {
+        Long currentUserId = currentUserId(authentication);
+        if (!currentUserId.equals(senderId) && !currentUserId.equals(receiverId)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN);
+        }
+        Long partnerId = currentUserId.equals(senderId) ? receiverId : senderId;
+        return chatService.getMessagesBetweenUsers(currentUserId, partnerId);
+    }
+
     @DeleteMapping("/messages/clear")
-    @Transactional
-    public ResponseEntity<String> clearChat(
-            @RequestParam Long userId,
-            @RequestParam Long partnerId
-    ) {
-        chatService.clearChatHistory(userId, partnerId);
-        return ResponseEntity.ok("Chat cleared for user " + userId);
+    public String clearChat(@RequestParam Long partnerId, Authentication authentication) {
+        chatService.clearChatHistory(currentUserId(authentication), partnerId);
+        return "Chat cleared";
+    }
+
+    private void deliver(Long userId, String destination, Object payload) {
+        messagingTemplate.convertAndSendToUser(String.valueOf(userId), destination, payload);
+    }
+
+    private Long currentUserId(Authentication authentication) {
+        return ((User) authentication.getPrincipal()).getId();
     }
 }
